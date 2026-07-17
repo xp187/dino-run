@@ -1,0 +1,693 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Dino Run</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #f7f7f7;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: 'Courier New', monospace;
+  }
+  #wrap { text-align: center; }
+  canvas {
+    background: #ffffff;
+    border: 2px solid #535353;
+    border-radius: 6px;
+    max-width: 95vw;
+    image-rendering: pixelated;
+    touch-action: manipulation;
+    cursor: pointer;
+  }
+  #hint { color: #888; margin-top: 10px; font-size: 14px; letter-spacing: 1px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="800" height="260"></canvas>
+  <div id="hint">SPACE / UP / TAP = JUMP &nbsp;&middot;&nbsp; DOWN = DUCK &nbsp;&middot;&nbsp; R = RESTART</div>
+</div>
+<script>
+'use strict';
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width;
+const H = canvas.height;
+const GROUND_Y = H - 36;
+
+// ---------- Dino pixel art (each char = one 2x2 px block) ----------
+const PX = 2;
+const DINO_BODY = [
+  "....................",
+  "...........#######..",
+  "..........#########.",
+  "..........##.#####..",
+  "..........#########.",
+  "..........#########.",
+  "..........########..",
+  "..........#####.....",
+  "..........######....",
+  "#........#######....",
+  "#.......########....",
+  "##.....#########....",
+  "###...##########....",
+  "###################.",
+  ".##################.",
+  "..################..",
+  "...##############...",
+  "....############....",
+  ".....##########.....",
+  "......########......",
+  ".......######.......",
+];
+const DINO_LEGS = [
+  [
+    ".......##..##.......",
+    ".......#...##.......",
+    ".......##...........",
+  ],
+  [
+    ".......##..##.......",
+    ".......##...#.......",
+    ".............##.....",
+  ],
+];
+const DINO_W = 20 * PX;
+const DINO_H = 24 * PX;
+const DINO_X = 48;
+
+// ---------- Ducking dino (24 wide, 14 body rows + 3 leg rows) ----------
+const DUCK_BODY = [
+  "........................",
+  "..........###########...",
+  ".........#############..",
+  ".........##.##########..",
+  ".........#############..",
+  ".........#############..",
+  ".........###########....",
+  "#........###########....",
+  "##......#############...",
+  "########################",
+  ".######################.",
+  "..####################..",
+  "...##################...",
+  "....################....",
+];
+const DUCK_LEGS = [
+  [
+    "......####...####.......",
+    "......##......##........",
+    "......###.....###.......",
+  ],
+  [
+    ".......####...####......",
+    ".......##......##.......",
+    "........##......##......",
+  ],
+];
+const DUCK_W = 24 * PX;
+const DUCK_H = 17 * PX;
+
+// ---------- Bird (pterodactyl), two flap frames, 22x9 ----------
+const BIRD = [
+  [
+    "..........##..........",
+    "..........###.........",
+    "...##.....####........",
+    "....###..#####........",
+    ".....#########........",
+    "##################....",
+    "......###########.....",
+    ".........#########....",
+    "..........#######.....",
+  ],
+  [
+    "..........##..........",
+    "..........###.........",
+    "..........####........",
+    "..........#####.......",
+    ".....#########........",
+    "##################....",
+    "....###############...",
+    "...##....#########....",
+    "....##....########....",
+  ],
+];
+const BIRD_W = 22 * PX;
+const BIRD_H = 9 * PX;
+const BIRD_LIFTS = [0, 40, 72];   // low: must jump, mid: must duck, high: safe on ground
+
+// ---------- Color palettes ----------
+const DAY_PAL = {
+  sky0: '#a8e0f5', sky1: '#edf9ff',
+  sun: '#ffd54a',
+  star: null, moon: null,
+  mountain: '#c3d4e6', dune: '#ecdfc0',
+  cloud: '#ffffff',
+  ground: '#e8d8ac', line: '#8a7a5c', dash: '#b09e6e',
+  cactus: '#3e8948', dino: '#454545', bird: '#8b4557',
+  text: '#565656', rain: '#6b9ec4',
+};
+const NIGHT_PAL = {
+  sky0: '#0b0b1c', sky1: '#1e1e34',
+  sun: null,
+  star: '#eaeaF5', moon: '#f2eec9',
+  mountain: '#20203c', dune: '#282842',
+  cloud: '#3d3d58',
+  ground: '#252534', line: '#5d5d74', dash: '#41415c',
+  cactus: '#4d7a58', dino: '#e8e8e8', bird: '#c97b8a',
+  text: '#cfcfe0', rain: '#7a8fc4',
+};
+const NIGHT_PERIOD = 700;         // toggle day/night every 700 points
+
+// ---------- Weather ----------
+const WEATHERS = ['clear', 'cloudy', 'rain'];
+
+function shade(hex, f) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = Math.min(255, Math.round(((n >> 16) & 255) * f));
+  const g = Math.min(255, Math.round(((n >> 8) & 255) * f));
+  const b = Math.min(255, Math.round((n & 255) * f));
+  return '#' + ((r << 16) | (g << 8) | b).toString(16).padStart(6, '0');
+}
+
+// ---------- Tunables (feel / difficulty) ----------
+const START_SPEED = 300;   // px per second
+const MAX_SPEED = 800;
+const ACCEL = 9;           // speed gained per second
+const GRAVITY = 3000;
+const JUMP_V = -980;       // snappier, slightly higher jump
+const JUMP_CUT = 0.45;     // release jump key early -> short hop
+const FAST_FALL = 2.4;     // extra gravity multiplier when ducking in mid-air
+
+// ---------- State ----------
+let state = 'ready';       // 'ready' | 'play' | 'over'
+let dinoY, velY, onGround, duckHeld;
+let obstacles, clouds, dashes, stars, mountains, dunes, raindrops;
+let speed, distance, distSinceSpawn, spawnGap;
+let legTimer, legFrame;
+let score = 0;
+let hiScore = Number(localStorage.getItem('dino-hi') || 0);
+let lastMilestone = 0;
+let night = false, nextToggle = NIGHT_PERIOD;
+let weather = 'clear', weatherT = 20;
+let P = DAY_PAL;           // active palette (weather-adjusted)
+let shoot = null, shootT = 5;   // shooting star
+let lastTime = null;
+
+function reset() {
+  dinoY = GROUND_Y - DINO_H;
+  velY = 0;
+  onGround = true;
+  obstacles = [];
+  speed = START_SPEED;
+  distance = 0;
+  distSinceSpawn = 0;
+  spawnGap = 550;
+  legTimer = 0;
+  legFrame = 0;
+  score = 0;
+  lastMilestone = 0;
+  night = false;
+  nextToggle = NIGHT_PERIOD;
+  weather = 'clear';
+  weatherT = 16 + Math.random() * 10;
+  shoot = null;
+  shootT = 4 + Math.random() * 6;
+  applyTheme();
+  clouds = [];
+  for (let i = 0; i < 6; i++) {
+    clouds.push({ x: Math.random() * W, y: 24 + Math.random() * 70, s: 0.8 + Math.random() * 0.6 });
+  }
+  dashes = [];
+  for (let i = 0; i < 14; i++) {
+    dashes.push({ x: Math.random() * W, y: GROUND_Y + 6 + Math.random() * 14, w: 8 + Math.random() * 18 });
+  }
+  stars = [];
+  for (let i = 0; i < 12; i++) {
+    stars.push({ x: Math.random() * W, y: 10 + Math.random() * 90, tw: Math.random() * Math.PI * 2 });
+  }
+  mountains = [];
+  let mx = -40;
+  while (mx < W + 60) {
+    const mw = 90 + Math.random() * 130;
+    mountains.push({ x: mx, w: mw, h: 34 + Math.random() * 42 });
+    mx += mw * (0.55 + Math.random() * 0.5);
+  }
+  dunes = [];
+  for (let i = 0; i < 5; i++) {
+    dunes.push({ x: Math.random() * W, w: 60 + Math.random() * 90, h: 8 + Math.random() * 12 });
+  }
+  raindrops = [];
+  for (let i = 0; i < 70; i++) {
+    raindrops.push({ x: Math.random() * (W + 80), y: Math.random() * H, v: 640 + Math.random() * 260 });
+  }
+}
+
+function applyTheme() {
+  const base = night ? NIGHT_PAL : DAY_PAL;
+  P = Object.assign({}, base);
+  if (weather === 'rain') {
+    P.sky0 = shade(base.sky0, 0.72);
+    P.sky1 = shade(base.sky1, 0.72);
+    P.cloud = shade(base.cloud, 0.55);
+    P.mountain = shade(base.mountain, 0.85);
+    P.sun = null;                        // sun hidden behind rain clouds
+  } else if (weather === 'cloudy') {
+    P.cloud = shade(base.cloud, 0.82);
+  }
+  canvas.style.borderColor = P.line;
+}
+
+// ---------- Sound effects (WebAudio, no external files) ----------
+let actx = null;
+function ensureAudio() {
+  if (!actx) {
+    try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { actx = null; }
+  }
+  if (actx && actx.state === 'suspended') actx.resume();
+}
+function tone(freq, dur, type, vol, when, slideTo) {
+  if (!actx) return;
+  const t0 = actx.currentTime + (when || 0);
+  const osc = actx.createOscillator();
+  const g = actx.createGain();
+  osc.type = type || 'square';
+  osc.frequency.setValueAtTime(freq, t0);
+  if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+  g.gain.setValueAtTime(vol || 0.045, t0);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  osc.connect(g).connect(actx.destination);
+  osc.start(t0);
+  osc.stop(t0 + dur + 0.02);
+}
+const sfx = {
+  jump()  { tone(620, 0.09, 'square', 0.045, 0, 980); },
+  point() { tone(1046, 0.06, 'square', 0.04); tone(1568, 0.08, 'square', 0.04, 0.07); },
+  die()   { tone(320, 0.28, 'sawtooth', 0.06, 0, 90); },
+};
+
+// ---------- Drawing helpers ----------
+function drawPixels(map, x, y) {
+  for (let r = 0; r < map.length; r++) {
+    const row = map[r];
+    for (let c = 0; c < row.length; c++) {
+      if (row[c] === '#') ctx.fillRect(x + c * PX, y + r * PX, PX, PX);
+    }
+  }
+}
+
+function drawCactus(x, bottomY, w, h) {
+  const t = Math.max(4, Math.round(w * 0.36));   // trunk width
+  const cx = Math.round(x + (w - t) / 2);
+  const top = bottomY - h;
+  ctx.fillRect(cx, top, t, h);                   // trunk
+  const ah = Math.round(h * 0.30);               // arm height
+  const at = Math.max(3, Math.round(t * 0.55));  // arm thickness
+  const ly = top + Math.round(h * 0.18);         // left arm
+  ctx.fillRect(x, ly, at, ah);
+  ctx.fillRect(x, ly + ah - at, cx - x + at, at);
+  const ry = top + Math.round(h * 0.32);         // right arm
+  ctx.fillRect(x + w - at, ry, at, ah);
+  ctx.fillRect(cx + t - at, ry + ah - at, x + w - at - (cx + t - at) + at, at);
+}
+
+function drawCloud(c) {
+  const s = c.s;
+  ctx.fillRect(c.x, c.y, 46 * s, 12 * s);
+  ctx.fillRect(c.x + 10 * s, c.y - 8 * s, 24 * s, 8 * s);
+}
+
+function drawMoon(x, y, r) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.save();
+  ctx.fillStyle = night ? NIGHT_PAL.sky0 : P.sky0;
+  ctx.beginPath();
+  ctx.arc(x + r * 0.45, y - r * 0.25, r * 0.85, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawSun(x, y, r) {
+  ctx.save();
+  ctx.globalAlpha = 0.25;
+  ctx.beginPath();
+  ctx.arc(x, y, r * 1.8, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+// ---------- Game logic ----------
+function spawnObstacle() {
+  if (speed > 430 && Math.random() < 0.32) {
+    const lift = BIRD_LIFTS[Math.floor(Math.random() * BIRD_LIFTS.length)];
+    obstacles.push({ type: 'bird', x: W + 20, w: BIRD_W, bottomY: GROUND_Y - lift, fT: Math.random() * 0.3 });
+    return;
+  }
+  const large = Math.random() < 0.45;
+  const count = 1 + Math.floor(Math.random() * (large ? 2 : 3));
+  const parts = [];
+  let x = 0;
+  for (let i = 0; i < count; i++) {
+    const w = large ? 20 + Math.floor(Math.random() * 6) : 13 + Math.floor(Math.random() * 5);
+    const h = large ? 42 + Math.floor(Math.random() * 10) : 26 + Math.floor(Math.random() * 12);
+    parts.push({ dx: x, w, h });
+    x += w - 2;
+  }
+  obstacles.push({ type: 'cactus', x: W + 20, w: x + 2, parts });
+}
+
+function collides() {
+  let dx, dw, dy, dh;
+  if (duckHeld && onGround) {
+    dx = DINO_X + 6; dw = DUCK_W - 12;
+    dy = GROUND_Y - DUCK_H + 3; dh = DUCK_H - 5;
+  } else {
+    dx = DINO_X + 8; dw = DINO_W - 16;
+    dy = dinoY + 2; dh = DINO_H - 4;
+  }
+  for (const o of obstacles) {
+    if (o.type === 'bird') {
+      const px0 = o.x + 5, pw = BIRD_W - 10;
+      const py0 = o.bottomY - BIRD_H + 4, ph = BIRD_H - 7;
+      if (dx < px0 + pw && dx + dw > px0 && dy + dh > py0 && dy < py0 + ph) return true;
+    } else {
+      for (const p of o.parts) {
+        const px0 = o.x + p.dx + 3, pw = p.w - 6;
+        const py0 = GROUND_Y - p.h + 4;
+        if (dx < px0 + pw && dx + dw > px0 && dy + dh > py0) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function update(dt) {
+  speed = Math.min(MAX_SPEED, speed + ACCEL * dt);
+  distance += speed * dt;
+  score = Math.floor(distance / 25);
+
+  // Day/night cycle + score milestone sound
+  if (score >= nextToggle) {
+    night = !night;
+    nextToggle += NIGHT_PERIOD;
+    applyTheme();
+  }
+  const milestone = Math.floor(score / 100);
+  if (milestone > lastMilestone) {
+    lastMilestone = milestone;
+    sfx.point();
+  }
+
+  // Weather rotation: clear / cloudy / rain
+  weatherT -= dt;
+  if (weatherT <= 0) {
+    const r = Math.random();
+    weather = r < 0.45 ? 'clear' : (r < 0.75 ? 'cloudy' : 'rain');
+    weatherT = 16 + Math.random() * 14;
+    applyTheme();
+  }
+
+  // Dino physics
+  if (!onGround) {
+    velY += GRAVITY * (duckHeld ? FAST_FALL : 1) * dt;
+    dinoY += velY * dt;
+    if (dinoY >= GROUND_Y - DINO_H) {
+      dinoY = GROUND_Y - DINO_H;
+      velY = 0;
+      onGround = true;
+    }
+  } else {
+    legTimer += dt;
+    if (legTimer > 0.09) {
+      legTimer = 0;
+      legFrame = 1 - legFrame;
+    }
+  }
+
+  // Obstacles
+  distSinceSpawn += speed * dt;
+  if (distSinceSpawn > spawnGap) {
+    distSinceSpawn = 0;
+    spawnGap = 320 + speed * 0.55 + Math.random() * 380;
+    spawnObstacle();
+  }
+  for (const o of obstacles) {
+    o.x -= speed * dt;
+    if (o.type === 'bird') o.fT += dt;
+  }
+  obstacles = obstacles.filter(o => o.x + o.w > -10);
+
+  // Background parallax layers
+  for (const m of mountains) {
+    m.x -= speed * 0.06 * dt;
+    if (m.x + m.w < -10) {
+      m.w = 90 + Math.random() * 130;
+      m.h = 34 + Math.random() * 42;
+      m.x = W + 20 + Math.random() * 60;
+    }
+  }
+  for (const d of dunes) {
+    d.x -= speed * 0.25 * dt;
+    if (d.x + d.w < -10) {
+      d.w = 60 + Math.random() * 90;
+      d.h = 8 + Math.random() * 12;
+      d.x = W + 20 + Math.random() * 80;
+    }
+  }
+  for (const c of clouds) {
+    c.x -= speed * 0.15 * dt;
+    if (c.x < -60) { c.x = W + 40; c.y = 24 + Math.random() * 70; }
+  }
+  for (const d of dashes) {
+    d.x -= speed * dt;
+    if (d.x + d.w < 0) { d.x = W + Math.random() * 60; d.w = 8 + Math.random() * 18; }
+  }
+
+  // Rain
+  if (weather === 'rain') {
+    for (const r of raindrops) {
+      r.y += r.v * dt;
+      r.x -= 130 * dt;
+      if (r.y > GROUND_Y + 4) {
+        r.y = -10 - Math.random() * 30;
+        r.x = Math.random() * (W + 120);
+      }
+    }
+  }
+
+  // Shooting star (night only)
+  if (night) {
+    if (!shoot) {
+      shootT -= dt;
+      if (shootT <= 0) {
+        shoot = { x: W * 0.35 + Math.random() * W * 0.55, y: 16 + Math.random() * 40, life: 0.55 };
+        shootT = 4 + Math.random() * 8;
+      }
+    } else {
+      shoot.x -= 520 * dt;
+      shoot.y += 150 * dt;
+      shoot.life -= dt;
+      if (shoot.life <= 0) shoot = null;
+    }
+  } else {
+    shoot = null;
+  }
+
+  if (collides()) {
+    state = 'over';
+    sfx.die();
+    if (score > hiScore) {
+      hiScore = score;
+      localStorage.setItem('dino-hi', String(hiScore));
+    }
+  }
+}
+
+function draw() {
+  // Sky gradient
+  const grad = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+  grad.addColorStop(0, P.sky0);
+  grad.addColorStop(1, P.sky1);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, GROUND_Y + 1);
+
+  // Celestial
+  if (night) {
+    ctx.fillStyle = P.star;
+    for (const st of stars) {
+      ctx.globalAlpha = 0.45 + 0.4 * Math.abs(Math.sin(st.tw + performance.now() / 700));
+      ctx.fillRect(st.x, st.y, 2, 2);
+    }
+    ctx.globalAlpha = 1;
+    if (shoot) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, shoot.life * 1.8);
+      ctx.strokeStyle = P.star;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(shoot.x, shoot.y);
+      ctx.lineTo(shoot.x + 26, shoot.y - 7);
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.fillStyle = P.moon;
+    drawMoon(W - 140, 52, 13);
+  } else if (P.sun) {
+    ctx.fillStyle = P.sun;
+    drawSun(120, 52, 15);
+  }
+
+  // Far mountains (parallax, slowest)
+  ctx.fillStyle = P.mountain;
+  for (const m of mountains) {
+    ctx.beginPath();
+    ctx.moveTo(m.x, GROUND_Y + 1);
+    ctx.lineTo(m.x + m.w * 0.5, GROUND_Y + 1 - m.h);
+    ctx.lineTo(m.x + m.w, GROUND_Y + 1);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Dunes (parallax, mid speed)
+  ctx.fillStyle = P.dune;
+  for (const d of dunes) {
+    ctx.beginPath();
+    ctx.ellipse(d.x + d.w / 2, GROUND_Y + 2, d.w / 2, d.h, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Clouds (count depends on weather)
+  const cloudCount = weather === 'clear' ? 3 : 6;
+  ctx.save();
+  ctx.globalAlpha = weather === 'rain' ? 0.9 : 0.75;
+  ctx.fillStyle = P.cloud;
+  for (let i = 0; i < cloudCount; i++) drawCloud(clouds[i]);
+  ctx.restore();
+
+  // Ground strip, line and moving dashes
+  ctx.fillStyle = P.ground;
+  ctx.fillRect(0, GROUND_Y + 3, W, H - GROUND_Y - 3);
+  ctx.fillStyle = P.line;
+  ctx.fillRect(0, GROUND_Y + 1, W, 2);
+  ctx.fillStyle = P.dash;
+  for (const d of dashes) ctx.fillRect(d.x, d.y, d.w, 2);
+
+  // Obstacles
+  for (const o of obstacles) {
+    if (o.type === 'bird') {
+      ctx.fillStyle = P.bird;
+      drawPixels(BIRD[Math.floor(o.fT / 0.16) % 2], o.x, o.bottomY - BIRD_H);
+    } else {
+      ctx.fillStyle = P.cactus;
+      for (const p of o.parts) drawCactus(o.x + p.dx, GROUND_Y, p.w, p.h);
+    }
+  }
+
+  // Dino (ducking only possible on the ground)
+  ctx.fillStyle = P.dino;
+  if (duckHeld && onGround && state === 'play') {
+    drawPixels(DUCK_BODY, DINO_X - 4, GROUND_Y - DUCK_H);
+    drawPixels(DUCK_LEGS[legFrame], DINO_X - 4, GROUND_Y - 3 * PX);
+  } else {
+    drawPixels(DINO_BODY, DINO_X, dinoY);
+    drawPixels(DINO_LEGS[onGround ? legFrame : 0], DINO_X, dinoY + 21 * PX);
+  }
+
+  // Rain overlay
+  if (weather === 'rain') {
+    ctx.save();
+    ctx.globalAlpha = 0.55;
+    ctx.strokeStyle = P.rain;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    for (const r of raindrops) {
+      ctx.moveTo(r.x, r.y);
+      ctx.lineTo(r.x - 2.5, r.y + 9);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Score
+  ctx.fillStyle = P.text;
+  ctx.font = 'bold 16px "Courier New", monospace';
+  ctx.textAlign = 'right';
+  const s = String(score).padStart(5, '0');
+  const hi = String(hiScore).padStart(5, '0');
+  ctx.fillText('HI ' + hi + '  ' + s, W - 16, 26);
+
+  // Overlays
+  ctx.textAlign = 'center';
+  if (state === 'ready') {
+    ctx.font = 'bold 18px "Courier New", monospace';
+    ctx.fillText('PRESS SPACE TO START', W / 2, H / 2 - 20);
+  } else if (state === 'over') {
+    ctx.font = 'bold 22px "Courier New", monospace';
+    ctx.fillText('G A M E  O V E R', W / 2, H / 2 - 30);
+    ctx.font = '14px "Courier New", monospace';
+    ctx.fillText('press space to restart', W / 2, H / 2 - 6);
+  }
+}
+
+function loop(t) {
+  if (lastTime === null) lastTime = t;
+  const dt = Math.min((t - lastTime) / 1000, 0.05);
+  lastTime = t;
+  if (state === 'play') update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function jump() {
+  ensureAudio();
+  if (state === 'over') reset();
+  if (state !== 'play') state = 'play';
+  if (onGround) {
+    velY = JUMP_V;
+    onGround = false;
+    sfx.jump();
+  }
+}
+
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
+    e.preventDefault();
+    if (e.repeat) return;
+    jump();
+  } else if (e.code === 'ArrowDown' || e.code === 'KeyS') {
+    e.preventDefault();
+    duckHeld = true;
+  } else if (e.code === 'KeyR') {
+    ensureAudio();
+    reset();
+    state = 'play';
+  }
+});
+window.addEventListener('keyup', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
+    // Early release -> cut the jump short for a small hop
+    if (!onGround && velY < 0) velY *= JUMP_CUT;
+  } else if (e.code === 'ArrowDown' || e.code === 'KeyS') {
+    duckHeld = false;
+  }
+});
+canvas.addEventListener('pointerdown', jump);
+
+reset();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
